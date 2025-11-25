@@ -143,21 +143,29 @@ export class BookmarkCodeWebviewProvider {
 			}
 
 			// Decode semantic tokens with the correct legend and modifiers
-			const tokens = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult);
-			this.outputChannel.appendLine(`Decoded ${tokens.length} tokens`);
+			const semanticTokenList = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult);
+			this.outputChannel.appendLine(`Decoded ${semanticTokenList.length} semantic tokens`);
+			
+			// Get TextMate tokens to fill in gaps (keywords, strings, etc.)
+			const textmateTokens = await this.getTextmateTokens(doc, bookmark.range);
+			this.outputChannel.appendLine(`Got ${textmateTokens.length} TextMate tokens`);
+			
+			// Merge tokens: prioritize semantic tokens, but use TextMate for missing keywords/strings
+			const mergedTokens = this.mergeTokens(semanticTokenList, textmateTokens, bookmark.range);
+			this.outputChannel.appendLine(`Merged to ${mergedTokens.length} total tokens`);
 			
 			// Log all tokens for debugging
 			this.outputChannel.appendLine('=== ALL TOKENS ===');
-			tokens.forEach((token, idx) => {
+			mergedTokens.forEach((token, idx) => {
 				if (idx < 50) { // Limit to first 50 tokens to avoid spam
 					this.outputChannel.appendLine(`Token ${idx}: "${token.text}" | type: ${token.type} | modifiers: [${token.modifiers.join(', ')}] | line: ${token.line} | chars: ${token.startChar}-${token.endChar}`);
 				}
 			});
-			if (tokens.length > 50) {
-				this.outputChannel.appendLine(`... and ${tokens.length - 50} more tokens`);
+			if (mergedTokens.length > 50) {
+				this.outputChannel.appendLine(`... and ${mergedTokens.length - 50} more tokens`);
 			}
 			
-			return tokens;
+			return mergedTokens;
 		} catch (error) {
 			this.outputChannel.appendLine(`ERROR getting tokens: ${error}`);
 			this.outputChannel.show(true);
@@ -275,7 +283,174 @@ export class BookmarkCodeWebviewProvider {
 		return tokens;
 	}
 
+	private async getTextmateTokens(doc: vscode.TextDocument, range: vscode.Range): Promise<Token[]> {
+		const tokens: Token[] = [];
+		const rangeStartLine = range.start.line;
+		const rangeEndLine = range.end.line;
+		
+		try {
+			// Get the language ID
+			const languageId = doc.languageId;
+			
+			// Map language IDs to TextMate scope names
+			const languageToScope: { [key: string]: string } = {
+				'cpp': 'source.cpp',
+				'c': 'source.c',
+				'csharp': 'source.cs',
+				'go': 'source.go',
+				'java': 'source.java',
+				'javascript': 'source.js',
+				'javascriptreact': 'source.js.jsx',
+				'typescript': 'source.ts',
+				'typescriptreact': 'source.tsx',
+				'python': 'source.python',
+				'rust': 'source.rust',
+				'swift': 'source.swift',
+				'kotlin': 'source.kotlin',
+				'scala': 'source.scala',
+				'ruby': 'source.ruby',
+				'php': 'source.php',
+				'html': 'text.html.basic',
+				'css': 'source.css',
+				'scss': 'source.css.scss',
+				'json': 'source.json',
+				'xml': 'text.xml',
+				'yaml': 'source.yaml',
+				'markdown': 'text.markdown'
+			};
 
+			const scopeName = languageToScope[languageId] || `source.${languageId}`;
+			this.outputChannel.appendLine(`Getting TextMate tokens for language: ${languageId}, scope: ${scopeName}`);
+
+			// Try to load grammar from VS Code's extension path
+			// VS Code stores grammars in extensions, but we can't easily access them
+			// So we'll use a simpler regex-based approach for common patterns
+			
+			// Common keyword patterns by language
+			const keywordPatterns: { [key: string]: RegExp } = {
+				'cpp': /\b(alignas|alignof|and|and_eq|asm|auto|bitand|bitor|bool|break|case|catch|char|char8_t|char16_t|char32_t|class|compl|concept|const|constexpr|const_cast|continue|co_await|co_return|co_yield|decltype|default|delete|do|double|dynamic_cast|else|enum|explicit|export|extern|false|float|for|friend|goto|if|inline|int|long|mutable|namespace|new|noexcept|nullptr|operator|or|or_eq|private|protected|public|register|reinterpret_cast|requires|return|short|signed|sizeof|static|static_assert|static_cast|struct|switch|template|this|thread_local|throw|true|try|typedef|typeid|typename|union|unsigned|using|virtual|void|volatile|wchar_t|while|xor|xor_eq)\b/g,
+				'c': /\b(auto|break|case|char|const|continue|default|do|double|else|enum|extern|float|for|goto|if|int|long|register|return|short|signed|sizeof|static|struct|switch|typedef|union|unsigned|void|volatile|while)\b/g,
+				'javascript': /\b(break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|this|throw|try|typeof|var|void|while|with|yield|let|static|enum|implements|interface|package|private|protected|public|abstract|as|any|boolean|constructor|declare|get|module|require|number|set|string|symbol|type|from|of)\b/g,
+				'typescript': /\b(break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|this|throw|try|typeof|var|void|while|with|yield|let|static|enum|implements|interface|package|private|protected|public|abstract|as|any|boolean|constructor|declare|get|module|require|number|set|string|symbol|type|from|of|namespace|abstract|async|await|is|keyof|readonly|infer|extends|keyof|typeof)\b/g,
+				'python': /\b(and|as|assert|break|class|continue|def|del|elif|else|except|exec|finally|for|from|global|if|import|in|is|lambda|not|or|pass|print|raise|return|try|while|with|yield|None|True|False)\b/g,
+				'java': /\b(abstract|assert|boolean|break|byte|case|catch|char|class|const|continue|default|do|double|else|enum|extends|final|finally|float|for|goto|if|implements|import|instanceof|int|interface|long|native|new|package|private|protected|public|return|short|static|strictfp|super|switch|synchronized|this|throw|throws|transient|try|void|volatile|while)\b/g,
+				'go': /\b(break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var)\b/g,
+				'rust': /\b(as|async|await|break|const|continue|crate|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|super|trait|true|type|unsafe|use|where|while|static|dyn|abstract|become|box|do|final|macro|override|priv|try|typeof|unsized|virtual|yield)\b/g
+			};
+
+			const stringPattern = /("([^"\\]|\\.)*"|'([^'\\]|\\.)*'|`([^`\\]|\\.)*`)/g;
+			
+			// Tokenize line by line to get correct positions
+			for (let lineNum = rangeStartLine; lineNum <= rangeEndLine && lineNum < doc.lineCount; lineNum++) {
+				const docLine = doc.lineAt(lineNum);
+				const fullLineText = docLine.text;
+				
+				// Determine the range of characters to search on this line
+				let lineStartChar = 0;
+				let lineEndChar = fullLineText.length;
+				
+				if (lineNum === rangeStartLine) {
+					lineStartChar = range.start.character;
+				}
+				if (lineNum === rangeEndLine) {
+					lineEndChar = range.end.character;
+				}
+				
+				// Extract the relevant portion of the line
+				const lineText = fullLineText.substring(lineStartChar, lineEndChar);
+				const relativeLine = lineNum - rangeStartLine;
+				
+				// Tokenize keywords on this line
+				const keywordPattern = keywordPatterns[languageId];
+				if (keywordPattern) {
+					keywordPattern.lastIndex = 0;
+					let match;
+					while ((match = keywordPattern.exec(lineText)) !== null) {
+						// Position is relative to the start of the extracted line portion
+						// For display, we need it relative to the start of the code block
+						// For the first line, we need to account for the starting character offset
+						const startChar = match.index;
+						const endChar = startChar + match[0].length;
+						
+						tokens.push({
+							text: match[0],
+							type: 'keyword',
+							modifiers: [],
+							line: relativeLine,
+							startChar: startChar,
+							endChar: endChar
+						});
+					}
+				}
+
+				// Tokenize strings on this line
+				stringPattern.lastIndex = 0;
+				let match;
+				while ((match = stringPattern.exec(lineText)) !== null) {
+					const startChar = match.index;
+					const endChar = startChar + match[0].length;
+					
+					tokens.push({
+						text: match[0],
+						type: 'string',
+						modifiers: [],
+						line: relativeLine,
+						startChar: startChar,
+						endChar: endChar
+					});
+				}
+			}
+
+			this.outputChannel.appendLine(`TextMate tokenization found ${tokens.length} tokens (keywords + strings)`);
+		} catch (error) {
+			this.outputChannel.appendLine(`Error getting TextMate tokens: ${error}`);
+		}
+
+		return tokens;
+	}
+
+	private mergeTokens(semanticTokens: Token[], textmateTokens: Token[], range: vscode.Range): Token[] {
+		const merged: Token[] = [];
+		const semanticMap = new Map<string, Token>();
+		
+		// Index semantic tokens by position
+		for (const token of semanticTokens) {
+			const key = `${token.line}:${token.startChar}:${token.endChar}`;
+			semanticMap.set(key, token);
+		}
+
+		// Add all semantic tokens
+		merged.push(...semanticTokens);
+
+		// Add TextMate tokens that don't overlap with semantic tokens
+		for (const tmToken of textmateTokens) {
+			// Check if this position is already covered by a semantic token
+			let overlaps = false;
+			for (const semToken of semanticTokens) {
+				if (semToken.line === tmToken.line) {
+					// Check if they overlap
+					if (!(tmToken.endChar <= semToken.startChar || tmToken.startChar >= semToken.endChar)) {
+						overlaps = true;
+						break;
+					}
+				}
+			}
+			
+			if (!overlaps) {
+				merged.push(tmToken);
+			}
+		}
+
+		// Sort by line and position
+		merged.sort((a, b) => {
+			if (a.line !== b.line) {
+				return a.line - b.line;
+			}
+			return a.startChar - b.startChar;
+		});
+
+		return merged;
+	}
 
 	private escapeHtml(text: string): string {
 		return text
@@ -540,3 +715,4 @@ export class BookmarkCodeWebviewProvider {
 		}
 	}
 }
+
