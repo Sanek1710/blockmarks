@@ -3,12 +3,14 @@ import { BookmarkManager, Bookmark } from './bookmarkManager';
 import { DocumentSymbolTracker } from './documentSymbolTracker';
 import { BookmarkListProvider, BookmarkListTreeItem } from './bookmarkListView';
 import { BookmarkCodeProvider, BookmarkCodeContentProvider, CodeBlockTreeItem, BookmarkCodeTreeItem } from './bookmarkCodeView';
+import { BookmarkCodeWebviewProvider } from './bookmarkCodeWebview';
 
 let bookmarkManager: BookmarkManager;
 let symbolTracker: DocumentSymbolTracker;
 let listProvider: BookmarkListProvider;
 let codeProvider: BookmarkCodeProvider;
 let codeContentProvider: BookmarkCodeContentProvider;
+let codeWebviewProvider: BookmarkCodeWebviewProvider;
 
 export function activate(context: vscode.ExtensionContext) {
 	console.log('Blockmarks extension is now active!');
@@ -23,6 +25,7 @@ export function activate(context: vscode.ExtensionContext) {
 	listProvider = new BookmarkListProvider(bookmarkManager);
 	codeProvider = new BookmarkCodeProvider(bookmarkManager);
 	codeContentProvider = new BookmarkCodeContentProvider(bookmarkManager);
+	codeWebviewProvider = new BookmarkCodeWebviewProvider(context, bookmarkManager);
 
 	// Register tree views
 	const listView = vscode.window.createTreeView('blockmarks.list', {
@@ -113,14 +116,8 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	const showCodeViewCommand = vscode.commands.registerCommand('blockmarks.showCodeView', async () => {
-		const uri = vscode.Uri.parse('blockmarks:code');
-		const document = await vscode.workspace.openTextDocument(uri);
-		const editor = await vscode.window.showTextDocument(document, {
-			viewColumn: vscode.ViewColumn.Beside,
-			preview: false
-		});
-		// Set language to markdown for better rendering of code blocks
-		await vscode.languages.setTextDocumentLanguage(document, 'markdown');
+		// Use webview instead of markdown document for better code rendering
+		codeWebviewProvider.show();
 	});
 
 	const refreshCommand = vscode.commands.registerCommand('blockmarks.refresh', () => {
