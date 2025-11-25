@@ -1,6 +1,14 @@
 import * as vscode from 'vscode';
 import { BookmarkManager, Bookmark } from './bookmarkManager';
 
+interface Token {
+	text: string;
+	type: string;
+	line: number;
+	startChar: number;
+	endChar: number;
+}
+
 export class BookmarkCodeWebviewProvider {
 	private panel: vscode.WebviewPanel | undefined;
 	private context: vscode.ExtensionContext;
@@ -14,7 +22,7 @@ export class BookmarkCodeWebviewProvider {
 	public show() {
 		if (this.panel) {
 			this.panel.reveal();
-			this.updateContent(); // Refresh content when revealing
+			this.updateContent();
 			return;
 		}
 
@@ -74,28 +82,15 @@ export class BookmarkCodeWebviewProvider {
 				return;
 			}
 
-		// Group bookmarks by file
-		const bookmarksByFile = new Map<string, Bookmark[]>();
-		for (const bookmark of bookmarks) {
-			const fileUri = vscode.Uri.parse(bookmark.fileUri);
-			const fileName = vscode.workspace.asRelativePath(fileUri) || fileUri.fsPath.split('/').pop() || fileUri.fsPath;
-			
-			if (!bookmarksByFile.has(fileName)) {
-				bookmarksByFile.set(fileName, []);
-			}
-			bookmarksByFile.get(fileName)!.push(bookmark);
-		}
-
-			// Get language for each bookmark
-			const codeBlocks: Array<{ bookmark: Bookmark; fileName: string; language: string }> = [];
-			
-			for (const [fileName, fileBookmarks] of bookmarksByFile) {
-				for (const bookmark of fileBookmarks) {
+			// Process each bookmark to get tokens
+			const codeBlocks = await Promise.all(
+				bookmarks.map(async (bookmark) => {
 					const fileUri = vscode.Uri.parse(bookmark.fileUri);
-					const language = this.detectLanguage(fileUri);
-					codeBlocks.push({ bookmark, fileName, language });
-				}
-			}
+					const fileName = vscode.workspace.asRelativePath(fileUri) || fileUri.fsPath.split('/').pop() || fileUri.fsPath;
+					const tokens = await this.getTokensForBookmark(bookmark);
+					return { bookmark, fileName, tokens };
+				})
+			);
 
 			this.panel.webview.html = this.getHtml(codeBlocks);
 		} catch (error) {
@@ -106,35 +101,159 @@ export class BookmarkCodeWebviewProvider {
 		}
 	}
 
-	private detectLanguage(uri: vscode.Uri): string {
-		const ext = uri.fsPath.split('.').pop()?.toLowerCase();
-		const languageMap: { [key: string]: string } = {
-			'ts': 'typescript',
-			'tsx': 'typescript',
-			'js': 'javascript',
-			'jsx': 'javascript',
-			'py': 'python',
-			'java': 'java',
-			'cpp': 'cpp',
-			'c': 'c',
-			'cs': 'csharp',
-			'go': 'go',
-			'rs': 'rust',
-			'rb': 'ruby',
-			'php': 'php',
-			'swift': 'swift',
-			'kt': 'kotlin',
-			'scala': 'scala',
-			'html': 'html',
-			'css': 'css',
-			'scss': 'scss',
-			'json': 'json',
-			'xml': 'xml',
-			'yaml': 'yaml',
-			'yml': 'yaml',
-			'md': 'markdown',
-		};
-		return languageMap[ext || ''] || 'plaintext';
+	private async getTokensForBookmark(bookmark: Bookmark): Promise<Token[]> {
+		try {
+			const fileUri = vscode.Uri.parse(bookmark.fileUri);
+			const doc = await vscode.workspace.openTextDocument(fileUri);
+
+			// Get semantic tokens from LSP
+			const semanticTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | null>(
+				'vscode.executeDocumentSemanticTokensProvider',
+				doc.uri
+			);
+
+			if (!semanticTokens || !semanticTokens.data || semanticTokens.data.length === 0) {
+				return this.getFallbackTokens(bookmark.code, bookmark.range);
+			}
+
+			// Decode semantic tokens
+			return this.decodeSemanticTokens(semanticTokens, doc, bookmark.range);
+		} catch (error) {
+			console.error('Error getting tokens:', error);
+			return this.getFallbackTokens(bookmark.code, bookmark.range);
+		}
+	}
+
+	private decodeSemanticTokens(semanticTokens: vscode.SemanticTokens, doc: vscode.TextDocument, range: vscode.Range): Token[] {
+		const tokens: Token[] = [];
+		const data = semanticTokens.data;
+		
+		// Standard semantic token types (VS Code default legend)
+		const tokenTypes = [
+			'class', 'enum', 'interface', 'namespace', 'typeParameter', 'type',
+			'parameter', 'variable', 'property', 'enumMember', 'event',
+			'function', 'method', 'macro', 'keyword', 'modifier',
+			'comment', 'string', 'number', 'regexp', 'operator'
+		];
+
+		let line = 0;
+		let character = 0;
+		const rangeStartLine = range.start.line;
+		const rangeEndLine = range.end.line;
+
+		for (let i = 0; i < data.length; i += 5) {
+			const deltaLine = data[i];
+			const deltaCharacter = data[i + 1];
+			const length = data[i + 2];
+			const tokenTypeIndex = data[i + 3];
+			const tokenModifiers = data[i + 4];
+
+			// Update position
+			if (deltaLine > 0) {
+				line += deltaLine;
+				character = deltaCharacter;
+			} else {
+				character += deltaCharacter;
+			}
+
+			// Skip tokens outside our range
+			if (line < rangeStartLine || line > rangeEndLine) {
+				continue;
+			}
+
+			// Check if token is within range on the line
+			if (line === rangeStartLine && character + length <= range.start.character) {
+				continue;
+			}
+			if (line === rangeEndLine && character >= range.end.character) {
+				continue;
+			}
+
+			// Get token text from document
+			if (line < doc.lineCount) {
+				const docLine = doc.lineAt(line);
+				const startChar = Math.max(character, line === rangeStartLine ? range.start.character : 0);
+				const endChar = Math.min(character + length, line === rangeEndLine ? range.end.character : docLine.text.length);
+				
+				if (startChar < endChar) {
+					const tokenText = docLine.text.substring(startChar, endChar);
+					
+					if (tokenText.trim().length > 0) {
+						// Get token type
+						const tokenType = tokenTypeIndex < tokenTypes.length 
+							? tokenTypes[tokenTypeIndex] 
+							: 'variable';
+
+						// Calculate relative position within the code block
+						const relativeLine = line - rangeStartLine;
+						const codeBlockStartChar = relativeLine === 0 ? range.start.character : 0;
+						const relativeStartChar = Math.max(0, startChar - codeBlockStartChar);
+						const relativeEndChar = relativeStartChar + tokenText.length;
+
+						tokens.push({
+							text: tokenText,
+							type: tokenType,
+							line: relativeLine,
+							startChar: relativeStartChar,
+							endChar: relativeEndChar
+						});
+					}
+				}
+			}
+		}
+
+		return tokens;
+	}
+
+	private getFallbackTokens(code: string, range: vscode.Range): Token[] {
+		// Simple fallback: split by whitespace and classify keywords
+		const tokens: Token[] = [];
+		const lines = code.split('\n');
+		const keywordRegex = /\b(const|let|var|function|class|interface|type|enum|export|import|async|await|return|if|else|for|while|switch|case|default|break|continue|try|catch|finally|throw|new|this|super|extends|implements|static|readonly|public|private|protected|abstract)\b/g;
+
+		for (let lineNum = 0; lineNum < lines.length; lineNum++) {
+			const line = lines[lineNum];
+			let lastIndex = 0;
+			let match;
+
+			keywordRegex.lastIndex = 0;
+			while ((match = keywordRegex.exec(line)) !== null) {
+				// Text before keyword
+				if (match.index > lastIndex) {
+					tokens.push({
+						text: line.substring(lastIndex, match.index),
+						type: 'variable',
+						line: lineNum,
+						startChar: lastIndex,
+						endChar: match.index
+					});
+				}
+
+				// Keyword
+				tokens.push({
+					text: match[0],
+					type: 'keyword',
+					line: lineNum,
+					startChar: match.index,
+					endChar: match.index + match[0].length
+				});
+
+				lastIndex = match.index + match[0].length;
+			}
+
+			// Remaining text
+			if (lastIndex < line.length) {
+				tokens.push({
+					text: line.substring(lastIndex),
+					type: 'variable',
+					line: lineNum,
+					startChar: lastIndex,
+					endChar: line.length
+				});
+			}
+		}
+
+		return tokens;
 	}
 
 	private escapeHtml(text: string): string {
@@ -147,14 +266,6 @@ export class BookmarkCodeWebviewProvider {
 	}
 
 	private getEmptyHtml(): string {
-		const vscodeStyles = `
-			:root {
-				--vscode-font-family: Consolas, "Courier New", monospace;
-				--vscode-foreground: #cccccc;
-				--vscode-editor-background: #1e1e1e;
-				--vscode-descriptionForeground: #989898;
-			}
-		`;
 		return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -162,7 +273,6 @@ export class BookmarkCodeWebviewProvider {
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>Bookmarks Code View</title>
 	<style>
-		${vscodeStyles}
 		body {
 			font-family: var(--vscode-font-family);
 			color: var(--vscode-foreground);
@@ -185,20 +295,7 @@ export class BookmarkCodeWebviewProvider {
 </html>`;
 	}
 
-	private getHtml(codeBlocks: Array<{ bookmark: Bookmark; fileName: string; language: string }>): string {
-		if (!this.panel) {
-			return '';
-		}
-
-		// Get VS Code theme colors using webview API
-		const theme = vscode.window.activeColorTheme;
-		const isDark = theme.kind === vscode.ColorThemeKind.Dark || theme.kind === vscode.ColorThemeKind.HighContrast;
-		
-		// Use webview's CSS variables - these are automatically injected by VS Code
-		const vscodeStyles = `
-			/* VS Code automatically injects CSS variables in webviews */
-		`;
-
+	private getHtml(codeBlocks: Array<{ bookmark: Bookmark; fileName: string; tokens: Token[] }>): string {
 		let html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -206,7 +303,6 @@ export class BookmarkCodeWebviewProvider {
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<title>Bookmarks Code View</title>
 	<style>
-		${vscodeStyles}
 		* {
 			box-sizing: border-box;
 			margin: 0;
@@ -217,10 +313,8 @@ export class BookmarkCodeWebviewProvider {
 			color: var(--vscode-foreground);
 			background-color: var(--vscode-editor-background);
 			padding: 0;
-			overflow-x: hidden;
 		}
 		.bookmark-section {
-			margin-bottom: 0;
 			border-bottom: 1px solid var(--vscode-panel-border);
 		}
 		.bookmark-header {
@@ -232,7 +326,6 @@ export class BookmarkCodeWebviewProvider {
 			display: flex;
 			align-items: center;
 			gap: 8px;
-			transition: background-color 0.1s;
 		}
 		.bookmark-header:hover {
 			background-color: var(--vscode-list-activeSelectionBackground);
@@ -248,7 +341,6 @@ export class BookmarkCodeWebviewProvider {
 			font-size: 10px;
 			text-align: center;
 			line-height: 16px;
-			color: var(--vscode-icon-foreground);
 		}
 		.bookmark-title {
 			font-weight: 600;
@@ -268,31 +360,24 @@ export class BookmarkCodeWebviewProvider {
 		.code-block {
 			display: none;
 			background-color: var(--vscode-editor-background);
-			border-top: 1px solid var(--vscode-panel-border);
 		}
 		.code-block.expanded {
 			display: block;
 		}
 		.code-content {
-			position: relative;
 			overflow-x: auto;
-		}
-		.code-wrapper {
-			position: relative;
-			font-family: var(--vscode-font-family);
-			font-size: 14px;
-			line-height: 19px;
 		}
 		.code-line {
 			display: flex;
-			min-height: 19px;
+			font-family: var(--vscode-editor-font-family);
+			font-size: var(--vscode-editor-font-size);
+			line-height: var(--vscode-editor-line-height);
 		}
 		.line-number {
-			display: inline-block;
 			width: 50px;
 			padding: 0 16px 0 10px;
 			text-align: right;
-			color: #858585;
+			color: var(--vscode-editorLineNumber-foreground);
 			user-select: none;
 			flex-shrink: 0;
 		}
@@ -301,70 +386,103 @@ export class BookmarkCodeWebviewProvider {
 			padding-left: 16px;
 			padding-right: 16px;
 			white-space: pre;
-			font-family: var(--vscode-font-family);
-			color: var(--vscode-foreground);
 		}
 		.code-line:hover .line-content {
-			background-color: rgba(128, 128, 128, 0.1);
+			background-color: var(--vscode-editor-lineHighlightBackground);
 		}
+		/* Token colors - VS Code Dark+ theme */
+		.token-class { color: #4ec9b0; }
+		.token-enum { color: #4ec9b0; }
+		.token-interface { color: #4ec9b0; }
+		.token-namespace { color: #4ec9b0; }
+		.token-typeParameter { color: #4ec9b0; }
+		.token-type { color: #4ec9b0; }
+		.token-parameter { color: #9cdcfe; }
+		.token-variable { color: #9cdcfe; }
+		.token-property { color: #9cdcfe; }
+		.token-enumMember { color: #b5cea8; }
+		.token-event { color: #dcdcaa; }
+		.token-function { color: #dcdcaa; }
+		.token-method { color: #dcdcaa; }
+		.token-macro { color: #569cd6; }
+		.token-keyword { color: #569cd6; font-weight: bold; }
+		.token-modifier { color: #569cd6; }
+		.token-comment { color: #6a9955; font-style: italic; }
+		.token-string { color: #ce9178; }
+		.token-number { color: #b5cea8; }
+		.token-regexp { color: #d16969; }
+		.token-operator { color: #d4d4d4; }
 	</style>
 </head>
 <body>`;
 
-		// Group by file
-		const byFile = new Map<string, typeof codeBlocks>();
-		for (const block of codeBlocks) {
-			if (!byFile.has(block.fileName)) {
-				byFile.set(block.fileName, []);
-			}
-			byFile.get(block.fileName)!.push(block);
-		}
-
 		let sectionIndex = 0;
-		for (const [fileName, blocks] of byFile) {
-			for (const block of blocks) {
-				const lines = block.bookmark.code.split('\n');
-				const startLine = block.bookmark.range.start.line + 1;
+		for (const block of codeBlocks) {
+			const startLine = block.bookmark.range.start.line + 1;
+			const lines = block.bookmark.code.split('\n');
+
+			// Build HTML for each line with tokens
+			const lineHtmls: string[] = [];
+			for (let i = 0; i < lines.length; i++) {
+				const line = lines[i];
+				const lineTokens = block.tokens.filter(t => t.line === i);
 				
-				html += `
+				let lineHtml = '';
+				let lastEnd = 0;
+
+				// Sort tokens by position
+				lineTokens.sort((a, b) => a.startChar - b.startChar);
+
+				for (const token of lineTokens) {
+					// Text before token
+					if (token.startChar > lastEnd) {
+						lineHtml += this.escapeHtml(line.substring(lastEnd, token.startChar));
+					}
+					
+					// Token with class
+					lineHtml += `<span class="token-${token.type}">${this.escapeHtml(token.text)}</span>`;
+					
+					lastEnd = token.endChar;
+				}
+
+				// Remaining text
+				if (lastEnd < line.length) {
+					lineHtml += this.escapeHtml(line.substring(lastEnd));
+				}
+
+				// If no tokens, just escape the line
+				if (lineTokens.length === 0) {
+					lineHtml = this.escapeHtml(line);
+				}
+
+				const displayLineNum = startLine + i;
+				lineHtmls.push(`<div class="code-line"><span class="line-number">${displayLineNum}</span><span class="line-content">${lineHtml || ' '}</span></div>`);
+			}
+
+			html += `
 	<div class="bookmark-section">
 		<div class="bookmark-header expanded" onclick="toggleSection(${sectionIndex})">
 			<span class="icon">▶</span>
 			<span class="bookmark-title">${this.escapeHtml(block.bookmark.symbolName)}</span>
 			<span class="bookmark-location">
 				<a href="#" onclick="event.stopPropagation(); openBookmark('${block.bookmark.id}'); return false;">
-					${this.escapeHtml(fileName)}:${block.bookmark.lineNumber}
+					${this.escapeHtml(block.fileName)}:${block.bookmark.lineNumber}
 				</a>
 			</span>
 		</div>
 		<div class="code-block expanded" id="section-${sectionIndex}">
 			<div class="code-content">
-				<div class="code-wrapper">`;
-				
-				lines.forEach((line, index) => {
-					const lineNum = startLine + index;
-					const escapedLine = this.escapeHtml(line);
-					html += `
-					<div class="code-line">
-						<span class="line-number">${lineNum}</span>
-						<span class="line-content">${escapedLine || ' '}</span>
-					</div>`;
-				});
-				
-				html += `
-				</div>
+				${lineHtmls.join('\n')}
 			</div>
 		</div>
 	</div>`;
-				sectionIndex++;
-			}
+			sectionIndex++;
 		}
 
 		html += `
 	<script>
 		(function() {
 			const vscode = acquireVsCodeApi();
-			
 			window.toggleSection = function(index) {
 				const header = event.currentTarget;
 				const section = document.getElementById('section-' + index);
@@ -373,12 +491,8 @@ export class BookmarkCodeWebviewProvider {
 					section.classList.toggle('expanded');
 				}
 			};
-			
 			window.openBookmark = function(bookmarkId) {
-				vscode.postMessage({
-					command: 'openBookmark',
-					bookmarkId: bookmarkId
-				});
+				vscode.postMessage({command: 'openBookmark', bookmarkId: bookmarkId});
 			};
 		})();
 	</script>

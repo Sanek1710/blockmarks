@@ -44,6 +44,16 @@
         "command": "blockmarks.refresh",
         "title": "Refresh Bookmarks",
         "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.removeBookmarkFromList",
+        "title": "Remove Bookmark",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.removeBookmarkFromCode",
+        "title": "Remove Bookmark",
+        "category": "Blockmarks"
       }
     ],
     "keybindings": [
