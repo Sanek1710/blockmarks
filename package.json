@@ -3,6 +3,7 @@
   "displayName": "blockmarks",
   "description": "Book mark your code blocks",
   "version": "0.0.1",
+  "publisher": "sanek1710",
   "author": "sanek1710",
   "engines": {
     "vscode": "^1.106.0"
