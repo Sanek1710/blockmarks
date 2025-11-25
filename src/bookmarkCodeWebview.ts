@@ -13,10 +13,12 @@ export class BookmarkCodeWebviewProvider {
 	private panel: vscode.WebviewPanel | undefined;
 	private context: vscode.ExtensionContext;
 	private bookmarkManager: BookmarkManager;
+	private outputChannel: vscode.OutputChannel;
 
 	constructor(context: vscode.ExtensionContext, bookmarkManager: BookmarkManager) {
 		this.context = context;
 		this.bookmarkManager = bookmarkManager;
+		this.outputChannel = vscode.window.createOutputChannel('Blockmarks');
 	}
 
 	public show() {
@@ -94,7 +96,8 @@ export class BookmarkCodeWebviewProvider {
 
 			this.panel.webview.html = this.getHtml(codeBlocks);
 		} catch (error) {
-			console.error('Error updating webview content:', error);
+			this.outputChannel.appendLine(`Error updating webview content: ${error}`);
+			this.outputChannel.show(true);
 			if (this.panel) {
 				this.panel.webview.html = `<html><body><h1>Error loading bookmarks</h1><p>${error}</p></body></html>`;
 			}
@@ -106,40 +109,74 @@ export class BookmarkCodeWebviewProvider {
 			const fileUri = vscode.Uri.parse(bookmark.fileUri);
 			const doc = await vscode.workspace.openTextDocument(fileUri);
 
-			// Get semantic tokens from LSP
-			const semanticTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | null>(
-				'vscode.executeDocumentSemanticTokensProvider',
+			this.outputChannel.appendLine(`Getting semantic tokens for ${bookmark.fileUri}`);
+			this.outputChannel.appendLine(`Range: ${bookmark.range.start.line}:${bookmark.range.start.character} - ${bookmark.range.end.line}:${bookmark.range.end.character}`);
+
+			// Get the legend first using the document-level command (not range-specific)
+			const legendResult = await vscode.commands.executeCommand<vscode.SemanticTokensLegend | null>(
+				'vscode.provideDocumentSemanticTokensLegend',
 				doc.uri
 			);
 
-			if (!semanticTokens || !semanticTokens.data || semanticTokens.data.length === 0) {
-				return this.getFallbackTokens(bookmark.code, bookmark.range);
+			if (!legendResult || !legendResult.tokenTypes || legendResult.tokenTypes.length === 0) {
+				this.outputChannel.appendLine('WARNING: No legend available - returning empty array');
+				this.outputChannel.show(true);
+				return [];
 			}
 
-			// Decode semantic tokens
-			return this.decodeSemanticTokens(semanticTokens, doc, bookmark.range);
+			this.outputChannel.appendLine(`Legend token types (${legendResult.tokenTypes.length}): ${legendResult.tokenTypes.join(', ')}`);
+
+			// Get semantic tokens for the specific range using the correct command
+			const semanticTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | null>(
+				'vscode.provideDocumentSemanticTokens',
+				doc.uri
+			);
+
+			this.outputChannel.appendLine(`Semantic tokens received: ${semanticTokens ? `data length: ${semanticTokens.data?.length || 0}` : 'null'}`);
+
+			if (!semanticTokens || !semanticTokens.data || semanticTokens.data.length === 0) {
+				this.outputChannel.appendLine('WARNING: No semantic tokens - returning empty array');
+				this.outputChannel.show(true);
+				return [];
+			}
+
+			// Decode semantic tokens with the correct legend
+			const tokens = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult.tokenTypes);
+			this.outputChannel.appendLine(`Decoded ${tokens.length} tokens`);
+			
+			return tokens;
 		} catch (error) {
-			console.error('Error getting tokens:', error);
-			return this.getFallbackTokens(bookmark.code, bookmark.range);
+			this.outputChannel.appendLine(`ERROR getting tokens: ${error}`);
+			this.outputChannel.show(true);
+			// Return empty tokens instead of fallback
+			return [];
 		}
 	}
 
-	private decodeSemanticTokens(semanticTokens: vscode.SemanticTokens, doc: vscode.TextDocument, range: vscode.Range): Token[] {
+
+	private decodeSemanticTokens(semanticTokens: vscode.SemanticTokens, doc: vscode.TextDocument, range: vscode.Range, legend: string[] | null): Token[] {
 		const tokens: Token[] = [];
 		const data = semanticTokens.data;
 		
-		// Standard semantic token types (VS Code default legend)
-		const tokenTypes = [
+		// Use provided legend or VS Code standard legend
+		// VS Code standard semantic token types (default legend)
+		const tokenTypes = legend || [
 			'class', 'enum', 'interface', 'namespace', 'typeParameter', 'type',
 			'parameter', 'variable', 'property', 'enumMember', 'event',
 			'function', 'method', 'macro', 'keyword', 'modifier',
 			'comment', 'string', 'number', 'regexp', 'operator'
 		];
 
+		this.outputChannel.appendLine(`Decoding tokens with legend (${tokenTypes.length} types): ${tokenTypes.join(', ')}`);
+		this.outputChannel.appendLine(`Data array length: ${data.length}, tokens: ${data.length / 5}`);
+
 		let line = 0;
 		let character = 0;
 		const rangeStartLine = range.start.line;
 		const rangeEndLine = range.end.line;
+
+		const seenIndices = new Set<number>();
+		const indexToText: { [key: number]: string[] } = {};
 
 		for (let i = 0; i < data.length; i += 5) {
 			const deltaLine = data[i];
@@ -179,10 +216,18 @@ export class BookmarkCodeWebviewProvider {
 					const tokenText = docLine.text.substring(startChar, endChar);
 					
 					if (tokenText.trim().length > 0) {
-						// Get token type
+						// Get token type directly from legend using index
 						const tokenType = tokenTypeIndex < tokenTypes.length 
 							? tokenTypes[tokenTypeIndex] 
 							: 'variable';
+
+						seenIndices.add(tokenTypeIndex);
+						if (!indexToText[tokenTypeIndex]) {
+							indexToText[tokenTypeIndex] = [];
+						}
+						if (indexToText[tokenTypeIndex].length < 3) {
+							indexToText[tokenTypeIndex].push(tokenText);
+						}
 
 						// Calculate relative position within the code block
 						const relativeLine = line - rangeStartLine;
@@ -202,59 +247,19 @@ export class BookmarkCodeWebviewProvider {
 			}
 		}
 
-		return tokens;
-	}
-
-	private getFallbackTokens(code: string, range: vscode.Range): Token[] {
-		// Simple fallback: split by whitespace and classify keywords
-		const tokens: Token[] = [];
-		const lines = code.split('\n');
-		const keywordRegex = /\b(const|let|var|function|class|interface|type|enum|export|import|async|await|return|if|else|for|while|switch|case|default|break|continue|try|catch|finally|throw|new|this|super|extends|implements|static|readonly|public|private|protected|abstract)\b/g;
-
-		for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-			const line = lines[lineNum];
-			let lastIndex = 0;
-			let match;
-
-			keywordRegex.lastIndex = 0;
-			while ((match = keywordRegex.exec(line)) !== null) {
-				// Text before keyword
-				if (match.index > lastIndex) {
-					tokens.push({
-						text: line.substring(lastIndex, match.index),
-						type: 'variable',
-						line: lineNum,
-						startChar: lastIndex,
-						endChar: match.index
-					});
-				}
-
-				// Keyword
-				tokens.push({
-					text: match[0],
-					type: 'keyword',
-					line: lineNum,
-					startChar: match.index,
-					endChar: match.index + match[0].length
-				});
-
-				lastIndex = match.index + match[0].length;
-			}
-
-			// Remaining text
-			if (lastIndex < line.length) {
-				tokens.push({
-					text: line.substring(lastIndex),
-					type: 'variable',
-					line: lineNum,
-					startChar: lastIndex,
-					endChar: line.length
-				});
-			}
-		}
+		// Debug output to output channel
+		this.outputChannel.appendLine(`Token type indices used: ${Array.from(seenIndices).sort((a, b) => a - b).join(', ')}`);
+		this.outputChannel.appendLine(`Sample texts per index: ${JSON.stringify(indexToText)}`);
+		const typeCounts: { [key: string]: number } = {};
+		tokens.forEach(t => {
+			typeCounts[t.type] = (typeCounts[t.type] || 0) + 1;
+		});
+		this.outputChannel.appendLine(`Final token type distribution: ${JSON.stringify(typeCounts)}`);
 
 		return tokens;
 	}
+
+
 
 	private escapeHtml(text: string): string {
 		return text

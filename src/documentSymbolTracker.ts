@@ -58,7 +58,7 @@ export class DocumentSymbolTracker {
 	async getSymbolAtPosition(uri: vscode.Uri, position: vscode.Position): Promise<vscode.DocumentSymbol | null> {
 		// First try cache
 		let symbols = this.symbolCache.get(uri.toString());
-		
+		 
 		// If not in cache, fetch
 		if (!symbols) {
 			try {
