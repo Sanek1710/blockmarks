@@ -86,7 +86,7 @@ export class BookmarkManager {
 			bookmark.range = range;
 			bookmark.code = document.getText(range);
 			bookmark.lineNumber = range.start.line + 1;
-			this.saveBookmarks();
+			// Don't save here - let the caller save after all updates
 			return true;
 		}
 		return false;
@@ -94,13 +94,16 @@ export class BookmarkManager {
 
 	async syncWithDocumentSymbols(uri: vscode.Uri, symbols: vscode.DocumentSymbol[]): Promise<void> {
 		const fileBookmarks = this.getBookmarksForFile(uri);
+		const document = await vscode.workspace.openTextDocument(uri);
 		
-		// Create a map of symbol identifiers
-		const symbolMap = new Map<string, vscode.DocumentSymbol>();
+		// Create a map of all symbols by name (to handle cases where line numbers changed)
+		const symbolsByName = new Map<string, vscode.DocumentSymbol[]>();
 		const collectSymbols = (symbols: vscode.DocumentSymbol[]) => {
 			for (const symbol of symbols) {
-				const key = `${symbol.name}#${symbol.range.start.line}#${symbol.range.start.character}`;
-				symbolMap.set(key, symbol);
+				if (!symbolsByName.has(symbol.name)) {
+					symbolsByName.set(symbol.name, []);
+				}
+				symbolsByName.get(symbol.name)!.push(symbol);
 				if (symbol.children) {
 					collectSymbols(symbol.children);
 				}
@@ -108,16 +111,94 @@ export class BookmarkManager {
 		};
 		collectSymbols(symbols);
 
-		// Update existing bookmarks if their symbols still exist
+		// Update ALL bookmarks in the file - match by symbol name and update ranges
 		for (const bookmark of fileBookmarks) {
-			const key = `${bookmark.symbolName}#${bookmark.range.start.line}#${bookmark.range.start.character}`;
-			const symbol = symbolMap.get(key);
-			if (symbol) {
-				// Symbol still exists, update the bookmark
-				await this.updateBookmarkCode(uri, symbol);
+			const candidates = symbolsByName.get(bookmark.symbolName) || [];
+			
+			if (candidates.length === 0) {
+				// Symbol no longer exists, keep bookmark as orphaned
+				continue;
 			}
-			// If symbol doesn't exist anymore, we keep the bookmark but it's "orphaned"
+			
+			// Find the best matching symbol
+			let matchedSymbol: vscode.DocumentSymbol | null = null;
+			
+			// First, try exact match by old position (for unchanged symbols)
+			for (const symbol of candidates) {
+				if (symbol.range.start.line === bookmark.range.start.line && 
+					symbol.range.start.character === bookmark.range.start.character) {
+					matchedSymbol = symbol;
+					break;
+				}
+			}
+			
+			// If no exact match, try to match by code content similarity
+			if (!matchedSymbol) {
+				const bookmarkCode = bookmark.code.trim();
+				let bestMatch: { symbol: vscode.DocumentSymbol; similarity: number } | null = null;
+				
+				for (const symbol of candidates) {
+					const symbolCode = document.getText(symbol.range).trim();
+					
+					// Calculate similarity (simple approach: compare code content)
+					if (symbolCode === bookmarkCode) {
+						matchedSymbol = symbol;
+						break; // Perfect match
+					}
+					
+					// Check if the start of the code matches (for cases where content changed slightly)
+					const minLen = Math.min(symbolCode.length, bookmarkCode.length, 100);
+					if (minLen > 0) {
+						const similarity = symbolCode.substring(0, minLen) === bookmarkCode.substring(0, minLen) 
+							? minLen / Math.max(symbolCode.length, bookmarkCode.length)
+							: 0;
+						
+						if (!bestMatch || similarity > bestMatch.similarity) {
+							bestMatch = { symbol, similarity };
+						}
+					}
+				}
+				
+				// Use best match if similarity is high enough, or if there's only one candidate
+				if (!matchedSymbol) {
+					if (candidates.length === 1) {
+						matchedSymbol = candidates[0];
+					} else if (bestMatch && bestMatch.similarity > 0.5) {
+						matchedSymbol = bestMatch.symbol;
+					}
+				}
+			}
+			
+			if (matchedSymbol) {
+				// Always update the bookmark with the new symbol range and code
+				const newId = `${uri.toString()}#${matchedSymbol.name}#${matchedSymbol.range.start.line}#${matchedSymbol.range.start.character}`;
+				
+				// If the ID changed (position changed), we need to update the map
+				if (bookmark.id !== newId) {
+					// Remove old bookmark
+					this.bookmarks.delete(bookmark.id);
+					
+					// Create updated bookmark
+					const updatedBookmark: Bookmark = {
+						id: newId,
+						fileUri: bookmark.fileUri,
+						symbolName: matchedSymbol.name,
+						range: matchedSymbol.range,
+						lineNumber: matchedSymbol.range.start.line + 1,
+						code: document.getText(matchedSymbol.range)
+					};
+					
+					this.bookmarks.set(newId, updatedBookmark);
+				} else {
+					// Same ID, just update the range and code
+					await this.updateBookmarkCode(uri, matchedSymbol);
+				}
+			}
+			// If no match found, keep the bookmark as "orphaned"
 		}
+		
+		// Save after all updates
+		this.saveBookmarks();
 	}
 
 	clearAll(): void {

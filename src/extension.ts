@@ -11,9 +11,27 @@ let listProvider: BookmarkListProvider;
 let codeProvider: BookmarkCodeProvider;
 let codeContentProvider: BookmarkCodeContentProvider;
 let codeWebviewProvider: BookmarkCodeWebviewProvider;
+let bookmarkDecorationType: vscode.TextEditorDecorationType;
 
 export function activate(context: vscode.ExtensionContext) {
 	console.log('Blockmarks extension is now active!');
+
+	// Create bookmark decoration type (gutter icon) - using a flag/bookmark icon
+	// SVG for a bookmark/flag icon
+	const bookmarkIconSvg = `
+		<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+			<path d="M3 2V14L8 10L13 14V2H3Z" fill="#FFD700" stroke="#FFA500" stroke-width="1"/>
+			<path d="M3 2H13" stroke="#FFA500" stroke-width="1.5"/>
+		</svg>
+	`;
+	const bookmarkIconUri = vscode.Uri.parse(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bookmarkIconSvg)}`);
+	
+	bookmarkDecorationType = vscode.window.createTextEditorDecorationType({
+		gutterIconPath: bookmarkIconUri,
+		gutterIconSize: 'contain',
+		overviewRulerColor: new vscode.ThemeColor('editorWarning.foreground'),
+		overviewRulerLane: vscode.OverviewRulerLane.Right
+	});
 
 	// Initialize bookmark manager
 	bookmarkManager = new BookmarkManager(context);
@@ -146,6 +164,56 @@ export function activate(context: vscode.ExtensionContext) {
 		})
 	);
 
+	// Function to update bookmark decorations in all editors
+	const updateBookmarkDecorations = () => {
+		const bookmarks = bookmarkManager.getAllBookmarks();
+		const decorationsByUri = new Map<string, vscode.DecorationOptions[]>();
+
+		// Group decorations by URI
+		for (const bookmark of bookmarks) {
+			const uri = bookmark.fileUri;
+			if (!decorationsByUri.has(uri)) {
+				decorationsByUri.set(uri, []);
+			}
+			// Only show decoration on the first line of the bookmark
+			const firstLineRange = new vscode.Range(
+				bookmark.range.start.line,
+				bookmark.range.start.character,
+				bookmark.range.start.line,
+				bookmark.range.start.character
+			);
+			decorationsByUri.get(uri)!.push({
+				range: firstLineRange,
+				hoverMessage: `Bookmark: ${bookmark.symbolName}`
+			});
+		}
+
+		// Apply decorations to all visible editors
+		vscode.window.visibleTextEditors.forEach(editor => {
+			const uri = editor.document.uri.toString();
+			const decorations = decorationsByUri.get(uri) || [];
+			editor.setDecorations(bookmarkDecorationType, decorations);
+		});
+	};
+
+	// Update decorations when bookmarks change
+	bookmarkManager.onDidChangeBookmarks(() => {
+		updateBookmarkDecorations();
+	});
+
+	// Update decorations when editors change
+	vscode.window.onDidChangeVisibleTextEditors(() => {
+		updateBookmarkDecorations();
+	});
+
+	// Update decorations when documents are opened
+	vscode.workspace.onDidOpenTextDocument(() => {
+		updateBookmarkDecorations();
+	});
+
+	// Initial decoration update
+	updateBookmarkDecorations();
+
 	// Add all disposables
 	context.subscriptions.push(
 		toggleBookmarkCommand,
@@ -157,7 +225,8 @@ export function activate(context: vscode.ExtensionContext) {
 		listView,
 		codeView,
 		contentProviderDisposable,
-		symbolTracker
+		symbolTracker,
+		bookmarkDecorationType
 	);
 
 	// Show code view when clicking on code view tree items

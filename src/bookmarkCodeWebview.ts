@@ -14,12 +14,10 @@ export class BookmarkCodeWebviewProvider {
 	private panel: vscode.WebviewPanel | undefined;
 	private context: vscode.ExtensionContext;
 	private bookmarkManager: BookmarkManager;
-	private outputChannel: vscode.OutputChannel;
 
 	constructor(context: vscode.ExtensionContext, bookmarkManager: BookmarkManager) {
 		this.context = context;
 		this.bookmarkManager = bookmarkManager;
-		this.outputChannel = vscode.window.createOutputChannel('Blockmarks');
 	}
 
 	public show() {
@@ -97,8 +95,7 @@ export class BookmarkCodeWebviewProvider {
 
 			this.panel.webview.html = this.getHtml(codeBlocks);
 		} catch (error) {
-			this.outputChannel.appendLine(`Error updating webview content: ${error}`);
-			this.outputChannel.show(true);
+			// Error handling - only show if panel exists
 			if (this.panel) {
 				this.panel.webview.html = `<html><body><h1>Error loading bookmarks</h1><p>${error}</p></body></html>`;
 			}
@@ -110,9 +107,6 @@ export class BookmarkCodeWebviewProvider {
 			const fileUri = vscode.Uri.parse(bookmark.fileUri);
 			const doc = await vscode.workspace.openTextDocument(fileUri);
 
-			this.outputChannel.appendLine(`Getting semantic tokens for ${bookmark.fileUri}`);
-			this.outputChannel.appendLine(`Range: ${bookmark.range.start.line}:${bookmark.range.start.character} - ${bookmark.range.end.line}:${bookmark.range.end.character}`);
-
 			// Get the legend first using the document-level command (not range-specific)
 			const legendResult = await vscode.commands.executeCommand<vscode.SemanticTokensLegend | null>(
 				'vscode.provideDocumentSemanticTokensLegend',
@@ -120,13 +114,8 @@ export class BookmarkCodeWebviewProvider {
 			);
 
 			if (!legendResult || !legendResult.tokenTypes || legendResult.tokenTypes.length === 0) {
-				this.outputChannel.appendLine('WARNING: No legend available - returning empty array');
-				this.outputChannel.show(true);
 				return [];
 			}
-
-			this.outputChannel.appendLine(`Legend token types (${legendResult.tokenTypes.length}): ${legendResult.tokenTypes.join(', ')}`);
-			this.outputChannel.appendLine(`Legend token modifiers (${legendResult.tokenModifiers.length}): ${legendResult.tokenModifiers.join(', ')}`);
 
 			// Get semantic tokens for the specific range using the correct command
 			const semanticTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | null>(
@@ -134,42 +123,22 @@ export class BookmarkCodeWebviewProvider {
 				doc.uri
 			);
 
-			this.outputChannel.appendLine(`Semantic tokens received: ${semanticTokens ? `data length: ${semanticTokens.data?.length || 0}` : 'null'}`);
-
 			if (!semanticTokens || !semanticTokens.data || semanticTokens.data.length === 0) {
-				this.outputChannel.appendLine('WARNING: No semantic tokens - returning empty array');
-				this.outputChannel.show(true);
 				return [];
 			}
 
 			// Decode semantic tokens with the correct legend and modifiers
 			const semanticTokenList = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult);
-			this.outputChannel.appendLine(`Decoded ${semanticTokenList.length} semantic tokens`);
 			
 			// Get TextMate tokens to fill in gaps (keywords, strings, etc.)
 			const textmateTokens = await this.getTextmateTokens(doc, bookmark.range);
-			this.outputChannel.appendLine(`Got ${textmateTokens.length} TextMate tokens`);
 			
 			// Merge tokens: prioritize semantic tokens, but use TextMate for missing keywords/strings
 			const mergedTokens = this.mergeTokens(semanticTokenList, textmateTokens, bookmark.range);
-			this.outputChannel.appendLine(`Merged to ${mergedTokens.length} total tokens`);
-			
-			// Log all tokens for debugging
-			this.outputChannel.appendLine('=== ALL TOKENS ===');
-			mergedTokens.forEach((token, idx) => {
-				if (idx < 50) { // Limit to first 50 tokens to avoid spam
-					this.outputChannel.appendLine(`Token ${idx}: "${token.text}" | type: ${token.type} | modifiers: [${token.modifiers.join(', ')}] | line: ${token.line} | chars: ${token.startChar}-${token.endChar}`);
-				}
-			});
-			if (mergedTokens.length > 50) {
-				this.outputChannel.appendLine(`... and ${mergedTokens.length - 50} more tokens`);
-			}
 			
 			return mergedTokens;
 		} catch (error) {
-			this.outputChannel.appendLine(`ERROR getting tokens: ${error}`);
-			this.outputChannel.show(true);
-			// Return empty tokens instead of fallback
+			// Return empty tokens on error
 			return [];
 		}
 	}
@@ -181,9 +150,6 @@ export class BookmarkCodeWebviewProvider {
 		
 		const tokenTypes = legend.tokenTypes;
 		const tokenModifiers = legend.tokenModifiers;
-
-		this.outputChannel.appendLine(`Decoding tokens with legend (${tokenTypes.length} types, ${tokenModifiers.length} modifiers)`);
-		this.outputChannel.appendLine(`Data array length: ${data.length}, tokens: ${data.length / 5}`);
 
 		let line = 0;
 		let character = 0;
@@ -271,15 +237,6 @@ export class BookmarkCodeWebviewProvider {
 			}
 		}
 
-		// Debug output to output channel
-		this.outputChannel.appendLine(`Token type indices used: ${Array.from(seenIndices).sort((a, b) => a - b).join(', ')}`);
-		this.outputChannel.appendLine(`Sample texts per index: ${JSON.stringify(indexToText)}`);
-		const typeCounts: { [key: string]: number } = {};
-		tokens.forEach(t => {
-			typeCounts[t.type] = (typeCounts[t.type] || 0) + 1;
-		});
-		this.outputChannel.appendLine(`Final token type distribution: ${JSON.stringify(typeCounts)}`);
-
 		return tokens;
 	}
 
@@ -320,7 +277,6 @@ export class BookmarkCodeWebviewProvider {
 			};
 
 			const scopeName = languageToScope[languageId] || `source.${languageId}`;
-			this.outputChannel.appendLine(`Getting TextMate tokens for language: ${languageId}, scope: ${scopeName}`);
 
 			// Try to load grammar from VS Code's extension path
 			// VS Code stores grammars in extensions, but we can't easily access them
@@ -401,9 +357,8 @@ export class BookmarkCodeWebviewProvider {
 				}
 			}
 
-			this.outputChannel.appendLine(`TextMate tokenization found ${tokens.length} tokens (keywords + strings)`);
 		} catch (error) {
-			this.outputChannel.appendLine(`Error getting TextMate tokens: ${error}`);
+			// Return empty tokens on error
 		}
 
 		return tokens;
@@ -608,15 +563,20 @@ export class BookmarkCodeWebviewProvider {
 		.token-number { color: #b5cea8; }
 		.token-regexp { color: #d16969; }
 		.token-operator { color: #d4d4d4; }
-		/* Modifier styles - constants should be different color */
-		.token-readonly { color: #4fc1ff; }
+		/* Modifier styles - but token type takes precedence */
 		.token-static { font-style: italic; }
-		.token-constant { color: #4fc1ff; }
-		/* Variable with readonly/constant modifier */
+		/* Constants should be different color, but only for variable/property types */
 		.token-variable.token-readonly,
 		.token-variable.token-constant { color: #4fc1ff; }
 		.token-property.token-readonly,
 		.token-property.token-constant { color: #4fc1ff; }
+		/* Method and function types should keep their color even with readonly modifier */
+		.token-method,
+		.token-method.token-readonly,
+		.token-method.token-constant { color: #dcdcaa; }
+		.token-function,
+		.token-function.token-readonly,
+		.token-function.token-constant { color: #dcdcaa; }
 	</style>
 </head>
 <body>`;
