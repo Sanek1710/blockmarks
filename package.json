@@ -9,15 +9,96 @@
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
-        "command": "blockmarks.helloWorld",
-        "title": "Hello World"
+        "command": "blockmarks.toggleBookmark",
+        "title": "Toggle Bookmark",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.openBookmark",
+        "title": "Open Bookmark",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.removeBookmark",
+        "title": "Remove Bookmark",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.clearAllBookmarks",
+        "title": "Clear All Bookmarks",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.showCodeView",
+        "title": "Show Code View",
+        "category": "Blockmarks"
+      },
+      {
+        "command": "blockmarks.refresh",
+        "title": "Refresh Bookmarks",
+        "category": "Blockmarks"
       }
-    ]
+    ],
+    "keybindings": [
+      {
+        "command": "blockmarks.toggleBookmark",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "blockmarks.list",
+          "name": "Bookmarks",
+          "when": "true"
+        }
+      ],
+      "blockmarks": [
+        {
+          "id": "blockmarks.code",
+          "name": "Code View",
+          "when": "true"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "blockmarks",
+          "title": "Blockmarks",
+          "icon": "$(bookmark)"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "blockmarks.refresh",
+          "when": "view == blockmarks.list || view == blockmarks.code",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "blockmarks.removeBookmarkFromList",
+          "when": "view == blockmarks.list && viewItem == bookmark",
+          "group": "inline"
+        },
+        {
+          "command": "blockmarks.removeBookmarkFromCode",
+          "when": "view == blockmarks.code && (viewItem == bookmarkCode || viewItem == codeBlock)",
+          "group": "inline"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run package",
