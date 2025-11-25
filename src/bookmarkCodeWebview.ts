@@ -4,6 +4,7 @@ import { BookmarkManager, Bookmark } from './bookmarkManager';
 interface Token {
 	text: string;
 	type: string;
+	modifiers: string[];
 	line: number;
 	startChar: number;
 	endChar: number;
@@ -125,6 +126,7 @@ export class BookmarkCodeWebviewProvider {
 			}
 
 			this.outputChannel.appendLine(`Legend token types (${legendResult.tokenTypes.length}): ${legendResult.tokenTypes.join(', ')}`);
+			this.outputChannel.appendLine(`Legend token modifiers (${legendResult.tokenModifiers.length}): ${legendResult.tokenModifiers.join(', ')}`);
 
 			// Get semantic tokens for the specific range using the correct command
 			const semanticTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | null>(
@@ -140,9 +142,20 @@ export class BookmarkCodeWebviewProvider {
 				return [];
 			}
 
-			// Decode semantic tokens with the correct legend
-			const tokens = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult.tokenTypes);
+			// Decode semantic tokens with the correct legend and modifiers
+			const tokens = this.decodeSemanticTokens(semanticTokens, doc, bookmark.range, legendResult);
 			this.outputChannel.appendLine(`Decoded ${tokens.length} tokens`);
+			
+			// Log all tokens for debugging
+			this.outputChannel.appendLine('=== ALL TOKENS ===');
+			tokens.forEach((token, idx) => {
+				if (idx < 50) { // Limit to first 50 tokens to avoid spam
+					this.outputChannel.appendLine(`Token ${idx}: "${token.text}" | type: ${token.type} | modifiers: [${token.modifiers.join(', ')}] | line: ${token.line} | chars: ${token.startChar}-${token.endChar}`);
+				}
+			});
+			if (tokens.length > 50) {
+				this.outputChannel.appendLine(`... and ${tokens.length - 50} more tokens`);
+			}
 			
 			return tokens;
 		} catch (error) {
@@ -154,20 +167,14 @@ export class BookmarkCodeWebviewProvider {
 	}
 
 
-	private decodeSemanticTokens(semanticTokens: vscode.SemanticTokens, doc: vscode.TextDocument, range: vscode.Range, legend: string[] | null): Token[] {
+	private decodeSemanticTokens(semanticTokens: vscode.SemanticTokens, doc: vscode.TextDocument, range: vscode.Range, legend: vscode.SemanticTokensLegend): Token[] {
 		const tokens: Token[] = [];
 		const data = semanticTokens.data;
 		
-		// Use provided legend or VS Code standard legend
-		// VS Code standard semantic token types (default legend)
-		const tokenTypes = legend || [
-			'class', 'enum', 'interface', 'namespace', 'typeParameter', 'type',
-			'parameter', 'variable', 'property', 'enumMember', 'event',
-			'function', 'method', 'macro', 'keyword', 'modifier',
-			'comment', 'string', 'number', 'regexp', 'operator'
-		];
+		const tokenTypes = legend.tokenTypes;
+		const tokenModifiers = legend.tokenModifiers;
 
-		this.outputChannel.appendLine(`Decoding tokens with legend (${tokenTypes.length} types): ${tokenTypes.join(', ')}`);
+		this.outputChannel.appendLine(`Decoding tokens with legend (${tokenTypes.length} types, ${tokenModifiers.length} modifiers)`);
 		this.outputChannel.appendLine(`Data array length: ${data.length}, tokens: ${data.length / 5}`);
 
 		let line = 0;
@@ -183,7 +190,7 @@ export class BookmarkCodeWebviewProvider {
 			const deltaCharacter = data[i + 1];
 			const length = data[i + 2];
 			const tokenTypeIndex = data[i + 3];
-			const tokenModifiers = data[i + 4];
+			const tokenModifiersBitmask = data[i + 4];
 
 			// Update position
 			if (deltaLine > 0) {
@@ -221,6 +228,14 @@ export class BookmarkCodeWebviewProvider {
 							? tokenTypes[tokenTypeIndex] 
 							: 'variable';
 
+						// Decode modifiers from bitmask
+						const activeModifiers: string[] = [];
+						for (let modIndex = 0; modIndex < tokenModifiers.length; modIndex++) {
+							if (tokenModifiersBitmask & (1 << modIndex)) {
+								activeModifiers.push(tokenModifiers[modIndex]);
+							}
+						}
+
 						seenIndices.add(tokenTypeIndex);
 						if (!indexToText[tokenTypeIndex]) {
 							indexToText[tokenTypeIndex] = [];
@@ -238,6 +253,7 @@ export class BookmarkCodeWebviewProvider {
 						tokens.push({
 							text: tokenText,
 							type: tokenType,
+							modifiers: activeModifiers,
 							line: relativeLine,
 							startChar: relativeStartChar,
 							endChar: relativeEndChar
@@ -417,6 +433,15 @@ export class BookmarkCodeWebviewProvider {
 		.token-number { color: #b5cea8; }
 		.token-regexp { color: #d16969; }
 		.token-operator { color: #d4d4d4; }
+		/* Modifier styles - constants should be different color */
+		.token-readonly { color: #4fc1ff; }
+		.token-static { font-style: italic; }
+		.token-constant { color: #4fc1ff; }
+		/* Variable with readonly/constant modifier */
+		.token-variable.token-readonly,
+		.token-variable.token-constant { color: #4fc1ff; }
+		.token-property.token-readonly,
+		.token-property.token-constant { color: #4fc1ff; }
 	</style>
 </head>
 <body>`;
@@ -444,8 +469,10 @@ export class BookmarkCodeWebviewProvider {
 						lineHtml += this.escapeHtml(line.substring(lastEnd, token.startChar));
 					}
 					
-					// Token with class
-					lineHtml += `<span class="token-${token.type}">${this.escapeHtml(token.text)}</span>`;
+					// Token with class - include modifiers in class name
+					const modifierClasses = token.modifiers.map(m => `token-${m}`).join(' ');
+					const tokenClass = `token-${token.type}${modifierClasses ? ' ' + modifierClasses : ''}`;
+					lineHtml += `<span class="${tokenClass}">${this.escapeHtml(token.text)}</span>`;
 					
 					lastEnd = token.endChar;
 				}
